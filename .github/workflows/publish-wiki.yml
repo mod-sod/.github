@@ -1,0 +1,128 @@
+name: Publish Wiki (reusable)
+
+# Reusable workflow: mirrors a caller repo's docs/ folder into that repo's GitHub
+# wiki. Call it from a repo with a ~15-line stub (see any mod-sod repo's
+# .github/workflows/publish-wiki.yml). The heavy logic lives here, once — edit it to
+# change wiki publishing across every repo at once.
+#
+# When called, the GITHUB_* context is the CALLER's: actions/checkout checks out the
+# caller repo, GITHUB_REPOSITORY is the caller, and (with `secrets: inherit`) the
+# caller's GITHUB_TOKEN pushes to the caller's <repo>.wiki.git.
+#
+# Each docs/<name>.md becomes a wiki page titled from the filename; docs/Home.md is
+# the landing page. Intra-doc links like (architecture.md) are rewritten to wiki
+# slugs. The `sidebar` input curates the grouped nav; unlisted docs land under "Other".
+
+on:
+  workflow_call:
+    inputs:
+      sidebar:
+        description: 'Curated nav: one line per heading, "Heading: base1 base2 ...". Empty lists all docs under "Other".'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write   # the GITHUB_TOKEN (from the caller) needs write to push the wiki
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build wiki pages from docs/
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIDEBAR: ${{ inputs.sidebar }}
+        run: |
+          set -euo pipefail
+
+          # "playerbot-commands" -> "Playerbot-Commands" (page slug; hyphens render as
+          # spaces in the wiki title). Non-alphanumerics collapse to hyphens first.
+          slugify() {
+            echo "$1" | sed -E 's/[^A-Za-z0-9]+/-/g' \
+              | awk -F- 'BEGIN{OFS="-"} { for (i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) substr($i,2) }1'
+          }
+
+          # Map each docs basename -> wiki slug (used for link rewriting).
+          declare -A MAP
+          for f in docs/*.md; do
+            base="$(basename "$f" .md)"
+            MAP["$base"]="$(slugify "$base")"
+          done
+
+          git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" wiki
+
+          # Copy each doc to its wiki page, rewriting intra-doc links to wiki slugs.
+          for f in docs/*.md; do
+            base="$(basename "$f" .md)"
+            slug="${MAP[$base]}"
+            out="wiki/${slug}.md"
+            cp "$f" "$out"
+            for src in "${!MAP[@]}"; do
+              dst="${MAP[$src]}"
+              sed -i -E "s@\]\(${src}\.md(#[^)]*)?\)@](${dst}\1)@g" "$out"
+            done
+          done
+
+          # ── Curated, grouped sidebar ──────────────────────────────────────────────
+          sidebar="wiki/_Sidebar.md"
+          declare -A SEEN
+          {
+            printf '### %s\n\n' "${GITHUB_REPOSITORY##*/}"   # the caller repo name
+            printf -- '- [[Home]]\n\n'
+          } > "$sidebar"
+          SEEN["Home"]=1
+
+          emit_section() {            # $1 = heading; $2.. = basenames in order
+            local heading="$1"; shift
+            local printed=0 base slug title
+            for base in "$@"; do
+              [ -f "docs/${base}.md" ] || continue
+              if [ "$printed" -eq 0 ]; then
+                printf -- '**%s**\n\n' "$heading" >> "$sidebar"; printed=1
+              fi
+              slug="${MAP[$base]}"; title="$(echo "$slug" | tr '-' ' ')"
+              printf -- '- [[%s|%s]]\n' "$title" "$slug" >> "$sidebar"
+              SEEN["$base"]=1
+            done
+            [ "$printed" -eq 1 ] && printf '\n' >> "$sidebar"
+          }
+
+          # Curated sections come from the `sidebar` input ("Heading: base1 base2 ...").
+          while IFS= read -r line; do
+            [ -z "${line//[[:space:]]/}" ] && continue
+            heading="${line%%:*}"
+            bases="${line#*:}"
+            emit_section "$heading" $bases
+          done <<< "$SIDEBAR"
+
+          # Catch-all: any doc not placed under a heading above.
+          others=()
+          for f in docs/*.md; do
+            base="$(basename "$f" .md)"
+            [ -n "${SEEN[$base]:-}" ] || others+=("$base")
+          done
+          if [ "${#others[@]}" -gt 0 ]; then
+            printf -- '**Other**\n\n' >> "$sidebar"
+            for base in "${others[@]}"; do
+              slug="${MAP[$base]}"; title="$(echo "$slug" | tr '-' ' ')"
+              printf -- '- [[%s|%s]]\n' "$title" "$slug" >> "$sidebar"
+            done
+          fi
+
+      - name: Commit + push to wiki
+        run: |
+          set -euo pipefail
+          cd wiki
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add -A
+            git commit -m "Sync wiki from docs/ (${GITHUB_SHA::7})"
+            git push
+          else
+            echo "No wiki changes to publish."
+          fi
